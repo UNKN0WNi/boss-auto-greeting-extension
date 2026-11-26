@@ -162,6 +162,8 @@
     return Array.from(root.querySelectorAll("a[href*='job_detail']"))
       .filter(visible)
       .filter((link) => {
+        // 后台标签页里页面不绘制，视口位置不可靠；此时处理所有已加载卡片即可
+        if (document.hidden) return true;
         const rect = link.getBoundingClientRect();
         return rect.left < window.innerWidth * 0.72 && rect.top > 40 && rect.top < window.innerHeight - 20;
       });
@@ -829,12 +831,46 @@
     return { sent, filtered: false };
   }
 
+  // 后台标签页会暂停 requestAnimationFrame，behavior:"smooth" 的滚动不会推进；
+  // 直接改 scrollTop 并主动派发 scroll 事件，兼容靠滚动事件加载更多的站点
+  function scrollByNow(scroller, top) {
+    if (typeof scroller.scrollTop === "number") {
+      scroller.scrollTop += top;
+    } else if (typeof scroller.scrollBy === "function") {
+      scroller.scrollBy(0, top);
+    }
+    try {
+      scroller.dispatchEvent(new Event("scroll"));
+      if (scroller !== window && scroller !== document) window.dispatchEvent(new Event("scroll"));
+    } catch (_) {
+      // 极简环境没有 Event 构造器时忽略，滚动本身已生效
+    }
+  }
+
+  async function waitUntilVisible() {
+    // 后台时站点通常不再加载新职位（IntersectionObserver 不触发），
+    // 保持任务存活，等用户切回职位页再继续；期间仍允许点「停止」
+    while (document.hidden && !state.stopped) await sleep(1000);
+    return !state.stopped;
+  }
+
   async function maybeLoadMore(settings) {
     if (settings.onlyCurrentPage) return false;
-    const before = document.body.scrollHeight;
-    window.scrollTo({ top: before, behavior: "smooth" });
+    const scroller = scrollableJobList();
+    const amount = Math.max(1200, scroller.clientHeight || window.innerHeight || 800);
+    const before = scroller.scrollHeight;
+    scrollByNow(scroller, amount);
     await sleep(1400);
-    return document.body.scrollHeight > before;
+    let grew = scroller.scrollHeight > before + 10;
+
+    if (!grew && document.hidden) {
+      await setRunner({ running: true, lastStatus: "页面在后台，等待切回职位页以加载下一批职位" });
+      if (!(await waitUntilVisible())) return false;
+      scrollByNow(scroller, amount);
+      await sleep(1400);
+      grew = scroller.scrollHeight > before + 10;
+    }
+    return grew;
   }
 
   function scrollableJobList() {
@@ -842,7 +878,7 @@
     const possible = [
       root,
       ...Array.from(root.querySelectorAll(".job-list-box,.search-job-result,.job-list,.job-list-container,.job-card-wrapper"))
-    ].filter((el) => el && el !== document && visible(el));
+    ].filter((el) => el && el !== document && (document.hidden || visible(el)));
 
     return possible.find((el) => el.scrollHeight > el.clientHeight + 20)
       || document.scrollingElement
@@ -855,8 +891,12 @@
     const beforeHeight = scroller.scrollHeight;
     const amount = Math.max(420, Math.floor((scroller.clientHeight || window.innerHeight) * 0.75));
 
-    scroller.scrollBy({ top: amount, behavior: "smooth" });
-    await sleep(1200);
+    if (document.hidden) {
+      scrollByNow(scroller, amount);
+    } else {
+      scroller.scrollBy({ top: amount, behavior: "smooth" });
+    }
+    await sleep(document.hidden ? 900 : 1200);
 
     const moved = Math.abs(scroller.scrollTop - beforeTop) > 10;
     const grew = scroller.scrollHeight > beforeHeight + 10;
@@ -892,6 +932,13 @@
             const scrolled = await scrollJobList();
             if (scrolled && idleScrolls < 8) {
               idleScrolls += 1;
+              continue;
+            }
+            // 后台标签页里即使滚到底，站点也可能不加载新职位；不要误判为「没有更多」而停止
+            if (document.hidden && !state.stopped) {
+              await setRunner({ running: true, lastStatus: "页面在后台，已滚到底；切回职位页后继续加载更多" });
+              if (!(await waitUntilVisible())) break;
+              idleScrolls = 0;
               continue;
             }
             break;
@@ -991,6 +1038,8 @@
     companyFromText,
     normalizeCompany,
     filterLogEntry,
+    scrollByNow,
+    leftJobLinks,
     // 排查字体映射是否变化：列出页面薪资元素里出现的私有区码位
     fontChars: () => {
       const counts = new Map();

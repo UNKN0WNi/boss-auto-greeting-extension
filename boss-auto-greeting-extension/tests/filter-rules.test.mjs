@@ -14,10 +14,12 @@ function loadExtension() {
       innerWidth: 1440,
       innerHeight: 900,
       getComputedStyle: () => ({ visibility: "visible", display: "block" }),
-      addEventListener: () => {}
+      addEventListener: () => {},
+      dispatchEvent: () => {}
     },
     document: {
       body: { innerText: "" },
+      hidden: false,
       querySelectorAll: () => [],
       querySelector: () => null,
       addEventListener: () => {},
@@ -33,6 +35,7 @@ function loadExtension() {
     location: { href: "https://www.zhipin.com/web/geek/jobs" },
     InputEvent: class {},
     KeyboardEvent: class {},
+    Event: class { constructor(type) { this.type = type; } },
     HTMLTextAreaElement: class {},
     HTMLInputElement: class {},
     URL,
@@ -40,10 +43,10 @@ function loadExtension() {
   };
   vm.createContext(context);
   vm.runInContext(code, context);
-  return context.window.__bossFilter;
+  return { api: context.window.__bossFilter, document: context.document };
 }
 
-const api = loadExtension();
+const { api, document: fakeDocument } = loadExtension();
 
 const JD = `
 岗位职责：
@@ -230,6 +233,34 @@ check("无可用详情面板时不会误记别的公司", api.filterLogEntry(noC
 
 const puaCompanyCard = fakeCard("后端工程师", [node(`星辰${String.fromCodePoint(0xE100)}科技有限公司`)]);
 check("公司名里的私有区字符被清除", api.filterLogEntry(puaCompanyCard, verdict).company, "星辰科技有限公司");
+
+// ---------- 后台标签页继续滚动投递 ----------
+
+const bgScroller = { scrollTop: 0, dispatchEvent: () => {} };
+fakeDocument.hidden = true;
+api.scrollByNow(bgScroller, 600);
+check("后台滚动直接改 scrollTop（不依赖 rAF）", bgScroller.scrollTop, 600);
+
+const eventScroller = {
+  scrollTop: 0,
+  dispatchEvent: () => { eventScroller.dispatched = true; },
+  scrollBy: () => { eventScroller.usedScrollBy = true; }
+};
+fakeDocument.hidden = false;
+api.scrollByNow(eventScroller, 600);
+check("即时滚动不走 smooth 接口", [eventScroller.scrollTop, Boolean(eventScroller.usedScrollBy)], [600, false]);
+check("滚动后派发 scroll 事件", eventScroller.dispatched, true);
+
+const offscreenLink = {
+  getBoundingClientRect: () => ({ left: 100, top: 950, width: 200, height: 60 })
+};
+const listRoot = {
+  querySelectorAll: (selector) => (selector.includes("job_detail") ? [offscreenLink] : [])
+};
+check("前台不把视口外卡片当成可处理职位", api.leftJobLinks(listRoot).length, 0);
+fakeDocument.hidden = true;
+check("后台不再按视口位置过滤卡片", api.leftJobLinks(listRoot).length, 1);
+fakeDocument.hidden = false;
 
 console.log(`通过 ${passed} / ${passed + failures.length}`);
 if (failures.length) {
